@@ -23,6 +23,8 @@ import {
   restT,
   TEXT_EFFECT_VALUES,
   type CopyTimeline,
+  type BriefTemplate,
+  type CreativeTemplateLayer,
   type MotionKind,
   type VideoCompositeRequest,
 } from "@campaignfoundry/CampaignOrchestration";
@@ -83,6 +85,19 @@ function mvhdDuration(bytes: Buffer): number {
   return version === 1
     ? Number(bytes.readBigUInt64BE(mvhd.payload + 4 + 8 + 8 + 4))
     : bytes.readUInt32BE(mvhd.payload + 4 + 4 + 4 + 4);
+}
+
+/** The mvhd duration in seconds (duration / timescale), either mvhd version. */
+function mvhdSeconds(bytes: Buffer): number {
+  const moov = parseMp4Boxes(bytes).find((b) => b.type === "moov");
+  if (!moov) throw new Error("no moov box");
+  const mvhd = parseMp4Boxes(bytes, moov.payload, moov.end).find((b) => b.type === "mvhd");
+  if (!mvhd) throw new Error("no mvhd box");
+  const version = bytes.readUInt8(mvhd.payload);
+  // Same layouts as mvhdDuration; v0 timescale sits at +12, v1 at +20.
+  return version === 1
+    ? Number(bytes.readBigUInt64BE(mvhd.payload + 24)) / bytes.readUInt32BE(mvhd.payload + 20)
+    : bytes.readUInt32BE(mvhd.payload + 16) / bytes.readUInt32BE(mvhd.payload + 12);
 }
 
 /** Track display dimensions from the tkhd box (fixed-point 16.16 in the last 8 bytes). */
@@ -926,6 +941,142 @@ describe("CanvasFfmpegVideoCompositor", () => {
       const poster = await loadImage(Buffer.from(result.poster));
       expect(poster.width).toBe(1080);
       expect(poster.height).toBe(1350);
+    },
+  );
+
+  // VT2 end to end: the template's trimmed video layers ride the same request
+  // `template` the use cases pass, so `compositeVideo`/`compositeFrame` must
+  // honour each span — painted inside `[startT, endT)` (closed at t = 1 when
+  // endT === 1), cleared outside, with no stale pixels on the reused canvas.
+  const spannedTemplate = (): BriefTemplate => ({
+    id: "tpl-spanned-video",
+    version: 1,
+    creativeType: "video",
+    unit: "standard-web",
+    layers: [
+      {
+        id: "video-a",
+        kind: "video",
+        span: { startT: 0, endT: 0.5 },
+        frame: { x: 0, y: 0, w: 0.5, h: 1, anchor: "middle" },
+      },
+      {
+        id: "video-b",
+        kind: "video",
+        span: { startT: 0.25, endT: 0.75 },
+        frame: { x: 0.5, y: 0, w: 0.5, h: 1, anchor: "middle" },
+      },
+      { id: "animated-text", kind: "animated-text" },
+    ] satisfies readonly CreativeTemplateLayer[],
+  });
+
+  const solidGround = (color: string): Uint8Array => {
+    const c = createCanvas(64, 64);
+    c.getContext("2d").fillStyle = color;
+    c.getContext("2d").fillRect(0, 0, 64, 64);
+    return c.toBuffer("image/png");
+  };
+
+  /** Decode one sampled PNG and read a single pixel. */
+  const pixelAt = async (png: Uint8Array, x: number, y: number) => {
+    const img = await loadImage(Buffer.from(png));
+    const c = createCanvas(img.width, img.height);
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    return ctx.getImageData(x, y, 1, 1).data;
+  };
+
+  // Sample points sit in each half's interior (x = 27 / 81 on the 108px
+  // canvas) at y = 60 — above the bottom-anchored headline and clear of the
+  // (absent) shade gradient, so a cleared rect reads alpha 0 exactly.
+  const spannedRequest = (over: Partial<VideoCompositeRequest> = {}): VideoCompositeRequest =>
+    videoRequest({
+      background: solidGround("#333333"),
+      template: spannedTemplate(),
+      ...over,
+    });
+
+  test("compositeVideo paints spanned video layers only inside their windows, with no stale pixels across the reused canvas", async () => {
+    const compositor = new CanvasFfmpegVideoCompositor({
+      spawn: fakeFfmpeg({}),
+      ffmpegPath: "/opt/ffmpeg",
+      inputs: fsInputs(projectRoot()),
+    });
+    const out = await compositor.compositeVideo(spannedRequest({ sampleAt: [0, 0.3, 0.6, 0.9] }));
+    expect(out.sampledFrames).toHaveLength(4);
+
+    // t = 0: only video-a (span [0, 0.5)) is live; video-b is span-excluded
+    // and cleared, not merely absent.
+    let left = await pixelAt(out.sampledFrames[0], 27, 60);
+    expect(left[3]).toBe(255);
+    expect(left[0]).toBe(51); // #333333
+    let right = await pixelAt(out.sampledFrames[0], 81, 60);
+    expect(right[3]).toBe(0);
+
+    // t = 0.3: both spans cover.
+    left = await pixelAt(out.sampledFrames[1], 27, 60);
+    expect(left[3]).toBe(255);
+    right = await pixelAt(out.sampledFrames[1], 81, 60);
+    expect(right[3]).toBe(255);
+
+    // t = 0.6: video-a left its span — its earlier paint must be GONE from
+    // the reused canvas (the pre-loop clear), video-b still paints.
+    left = await pixelAt(out.sampledFrames[2], 27, 60);
+    expect(left[3]).toBe(0);
+    right = await pixelAt(out.sampledFrames[2], 81, 60);
+    expect(right[3]).toBe(255);
+    expect(right[0]).toBe(51);
+
+    // t = 0.9: neither span covers (video-a ended, video-b is half-open).
+    left = await pixelAt(out.sampledFrames[3], 27, 60);
+    expect(left[3]).toBe(0);
+    right = await pixelAt(out.sampledFrames[3], 81, 60);
+    expect(right[3]).toBe(0);
+  });
+
+  test("compositeFrame honours the spans: mid-window picks the live layer, t = 1 clears both", async () => {
+    const compositor = new CanvasFfmpegVideoCompositor({
+      spawn: fakeFfmpeg({}),
+      ffmpegPath: "/opt/ffmpeg",
+      inputs: fsInputs(projectRoot()),
+    });
+    // atSec = 1 of 2s → frame 12/24 → t ≈ 0.52: video-a out of span, video-b in.
+    const mid = await compositor.compositeFrame(spannedRequest(), 1);
+    const midLeft = await pixelAt(mid.image, 27, 60);
+    expect(midLeft[3]).toBe(0);
+    const midRight = await pixelAt(mid.image, 81, 60);
+    expect(midRight[3]).toBe(255);
+
+    // atSec = durationSec → t = 1: neither span covers (neither endT is 1).
+    const end = await compositor.compositeFrame(spannedRequest(), 2);
+    expect((await pixelAt(end.image, 27, 60))[3]).toBe(0);
+    expect((await pixelAt(end.image, 81, 60))[3]).toBe(0);
+  });
+
+  test.skipIf(!ffmpegOk)(
+    skipReason ??
+      "trimmed video spans survive a REAL encode: sampled frames show each window, and mvhd duration matches the full clip",
+    async () => {
+      const compositor = new CanvasFfmpegVideoCompositor({ inputs: fsInputs(projectRoot()) });
+      const out = await compositor.compositeVideo(
+        spannedRequest({ durationSec: 2, fps: 12, sampleAt: [0, 0.3, 0.6, 0.9] }),
+      );
+      // Valid finalized mp4, duration 2s of 24 encoded frames (2 * 12).
+      const bytes = Buffer.from(out.video);
+      expect(parseMp4Boxes(bytes).map((b) => b.type)).toContain("moov");
+      expect(Math.abs(mvhdSeconds(bytes) - 2)).toBeLessThan(0.05);
+
+      // The windows match the fake-encode assertions above, on real frames.
+      expect((await pixelAt(out.sampledFrames[0], 27, 60))[3]).toBe(255);
+      expect((await pixelAt(out.sampledFrames[0], 81, 60))[3]).toBe(0);
+      expect((await pixelAt(out.sampledFrames[1], 27, 60))[3]).toBe(255);
+      expect((await pixelAt(out.sampledFrames[1], 81, 60))[3]).toBe(255);
+      expect((await pixelAt(out.sampledFrames[2], 27, 60))[3]).toBe(0);
+      expect((await pixelAt(out.sampledFrames[2], 81, 60))[3]).toBe(255);
+      expect((await pixelAt(out.sampledFrames[3], 27, 60))[3]).toBe(0);
+      expect((await pixelAt(out.sampledFrames[3], 81, 60))[3]).toBe(0);
+
+      expect(Array.from(out.poster.slice(0, 4))).toEqual(PNG_MAGIC);
     },
   );
 });
