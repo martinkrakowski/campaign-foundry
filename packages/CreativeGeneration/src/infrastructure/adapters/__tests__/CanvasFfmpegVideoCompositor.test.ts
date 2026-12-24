@@ -986,12 +986,17 @@ describe("CanvasFfmpegVideoCompositor", () => {
     return ctx.getImageData(x, y, 1, 1).data;
   };
 
+  // A video layer paints the request's background raster, so this colour IS the
+  // video content. It is one nothing else in the frame draws (not black, grey,
+  // the brand colour or headline white).
+  const VIDEO_RGBA = [200, 50, 20, 255];
+
   // Sample points sit in each half's interior (x = 27 / 81 on the 108px
   // canvas) at y = 60 — above the bottom-anchored headline and clear of the
   // (absent) shade gradient, so a cleared rect reads alpha 0 exactly.
   const spannedRequest = (over: Partial<VideoCompositeRequest> = {}): VideoCompositeRequest =>
     videoRequest({
-      background: solidGround("#333333"),
+      background: solidGround("#c83214"),
       template: spannedTemplate(),
       ...over,
     });
@@ -1008,24 +1013,22 @@ describe("CanvasFfmpegVideoCompositor", () => {
     // t = 0: only video-a (span [0, 0.5)) is live; video-b is span-excluded
     // and cleared, not merely absent.
     let left = await pixelAt(out.sampledFrames[0], 27, 60);
-    expect(left[3]).toBe(255);
-    expect(left[0]).toBe(51); // #333333
+    expect([...left]).toEqual(VIDEO_RGBA);
     let right = await pixelAt(out.sampledFrames[0], 81, 60);
     expect(right[3]).toBe(0);
 
     // t = 0.3: both spans cover.
     left = await pixelAt(out.sampledFrames[1], 27, 60);
-    expect(left[3]).toBe(255);
+    expect([...left]).toEqual(VIDEO_RGBA);
     right = await pixelAt(out.sampledFrames[1], 81, 60);
-    expect(right[3]).toBe(255);
+    expect([...right]).toEqual(VIDEO_RGBA);
 
     // t = 0.6: video-a left its span — its earlier paint must be GONE from
     // the reused canvas (the pre-loop clear), video-b still paints.
     left = await pixelAt(out.sampledFrames[2], 27, 60);
     expect(left[3]).toBe(0);
     right = await pixelAt(out.sampledFrames[2], 81, 60);
-    expect(right[3]).toBe(255);
-    expect(right[0]).toBe(51);
+    expect([...right]).toEqual(VIDEO_RGBA);
 
     // t = 0.9: neither span covers (video-a ended, video-b is half-open).
     left = await pixelAt(out.sampledFrames[3], 27, 60);
@@ -1045,7 +1048,7 @@ describe("CanvasFfmpegVideoCompositor", () => {
     const midLeft = await pixelAt(mid.image, 27, 60);
     expect(midLeft[3]).toBe(0);
     const midRight = await pixelAt(mid.image, 81, 60);
-    expect(midRight[3]).toBe(255);
+    expect([...midRight]).toEqual(VIDEO_RGBA);
 
     // atSec = durationSec → t = 1: neither span covers (neither endT is 1).
     const end = await compositor.compositeFrame(spannedRequest(), 2);
