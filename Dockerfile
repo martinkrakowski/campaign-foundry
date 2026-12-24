@@ -16,6 +16,8 @@ RUN yarn build
 FROM node:22-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production
+# Every command this image runs is `node`; the base image's bundled npm is unused.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=build --chown=node:node /app /app
 USER node
 # The API, by default; the web container and the migration job set their own command.
